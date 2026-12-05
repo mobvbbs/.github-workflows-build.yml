@@ -1,0 +1,298 @@
+name: Build Mod
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.12
+
+      - name: Dateien erzeugen und bauen
+        run: |
+          mkdir -p mod && cd mod
+          cat > settings.gradle <<'EOF_0'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF_0
+          cat > gradle.properties <<'EOF_1'
+          org.gradle.jvmargs=-Xmx1G
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.10
+          fabric_version=0.119.2+1.21.4
+          EOF_1
+          cat > build.gradle <<'EOF_2'
+          plugins {
+              id 'fabric-loom' version '1.9-SNAPSHOT'
+          }
+
+          version = "1.0.0"
+          group = "de.payfx"
+          base { archivesName = "payfx" }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": project.version }
+          }
+
+          tasks.withType(JavaCompile).configureEach { it.options.release = 21 }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF_2
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'EOF_3'
+          {
+            "schemaVersion": 1,
+            "id": "payfx",
+            "version": "${version}",
+            "name": "PayFX",
+            "description": "Sound und Animationen, wenn du jemanden bezahlst oder bezahlt wirst.",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["de.payfx.PayFxClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.16.0",
+              "minecraft": "~1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF_3
+          mkdir -p src/main/java/de/payfx
+          cat > src/main/java/de/payfx/PayFxClient.java <<'EOF_4'
+          package de.payfx;
+
+          import com.mojang.brigadier.arguments.StringArgumentType;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.sound.PositionedSoundInstance;
+          import net.minecraft.sound.SoundEvent;
+          import net.minecraft.sound.SoundEvents;
+
+          import java.util.Iterator;
+          import java.util.List;
+          import java.util.concurrent.CopyOnWriteArrayList;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public class PayFxClient implements ClientModInitializer {
+
+              // Formate von DonutSMP:  "You paid Name $1 (+$1 tax)"  und  "Name paid you $1"
+              // Gruppe 1 = Spielername, Gruppe 2 = Betrag
+              private static final Pattern INCOMING = Pattern.compile(
+                      "(?i)\\b([\\w.]{3,16}) paid you \\$\\s*([\\d.,]+\\s?[kmbtKMBT]?)");
+              private static final Pattern OUTGOING = Pattern.compile(
+                      "(?i)^\\s*you paid ([\\w.]{3,16}) \\$\\s*([\\d.,]+\\s?[kmbtKMBT]?)");
+              // =========================================================================
+
+              private static final List<PayEffect> EFFECTS = new CopyOnWriteArrayList<>();
+
+              @Override
+              public void onInitializeClient() {
+                  ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
+                      if (overlay) return;
+                      String text = message.getString();
+
+                      Matcher in = INCOMING.matcher(text);
+                      if (in.find()) {
+                          trigger(true, in.group(1), in.group(2));
+                          return;
+                      }
+                      Matcher out = OUTGOING.matcher(text);
+                      if (out.find()) {
+                          trigger(false, out.group(1), out.group(2));
+                      }
+                  });
+
+                  HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
+                      int w = ctx.getScaledWindowWidth();
+                      int h = ctx.getScaledWindowHeight();
+                      for (Iterator<PayEffect> it = EFFECTS.iterator(); it.hasNext(); ) {
+                          PayEffect e = it.next();
+                          if (e.finished()) {
+                              EFFECTS.remove(e);
+                          } else {
+                              e.render(ctx, w, h);
+                          }
+                      }
+                  });
+
+                  // Testbefehle: /payfx in Name 5k   |   /payfx out Name 5k
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                          dispatcher.register(ClientCommandManager.literal("payfx")
+                                  .then(ClientCommandManager.literal("in").executes(c -> {
+                                      trigger(true, "TestPlayer", "1.5M");
+                                      return 1;
+                                  }))
+                                  .then(ClientCommandManager.literal("out").executes(c -> {
+                                      trigger(false, "TestPlayer", "250K");
+                                      return 1;
+                                  }))));
+              }
+
+              private static void trigger(boolean incoming, String player, String amount) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  mc.execute(() -> {
+                      EFFECTS.add(new PayEffect(incoming, player, amount.trim()));
+                      if (incoming) {
+                          play(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.2f);
+                          play(SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, 1.0f);
+                          play(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.4f);
+                      } else {
+                          play(SoundEvents.ENTITY_ARROW_HIT_PLAYER, 0.8f);
+                          play(SoundEvents.BLOCK_AMETHYST_BLOCK_CHIME, 0.9f);
+                      }
+                  });
+              }
+
+              private static void play(SoundEvent sound, float pitch) {
+                  MinecraftClient.getInstance().getSoundManager()
+                          .play(PositionedSoundInstance.master(sound, pitch, 1.0f));
+              }
+          }
+          EOF_4
+          mkdir -p src/main/java/de/payfx
+          cat > src/main/java/de/payfx/PayEffect.java <<'EOF_5'
+          package de.payfx;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.font.TextRenderer;
+          import net.minecraft.client.gui.DrawContext;
+
+          import java.util.Random;
+
+          public class PayEffect {
+
+              private static final long DURATION = 3200;
+              private static final int COINS = 70;
+
+              private final boolean incoming;
+              private final String player;
+              private final String amount;
+              private final long start = System.currentTimeMillis();
+
+              private final float[] px = new float[COINS];   // x-Position (0..1)
+              private final float[] delay = new float[COINS]; // Startverzögerung (Sek.)
+              private final float[] fall = new float[COINS];  // Fall-Dauer (Sek.)
+              private final float[] size = new float[COINS];  // Größe
+
+              public PayEffect(boolean incoming, String player, String amount) {
+                  this.incoming = incoming;
+                  this.player = player;
+                  this.amount = amount;
+                  Random r = new Random();
+                  for (int i = 0; i < COINS; i++) {
+                      px[i] = r.nextFloat();
+                      delay[i] = r.nextFloat() * 1.0f;
+                      fall[i] = 1.0f + r.nextFloat() * 0.9f;
+                      size[i] = 1.0f + r.nextFloat() * 1.5f;
+                  }
+              }
+
+              public boolean finished() {
+                  return System.currentTimeMillis() - start > DURATION;
+              }
+
+              private static int argb(int alpha, int rgb) {
+                  alpha = Math.max(8, Math.min(255, alpha)); // Alpha <4 wird von Minecraft bei Text als "voll" gerendert
+                  return (alpha << 24) | (rgb & 0xFFFFFF);
+              }
+
+              public void render(DrawContext ctx, int w, int h) {
+                  TextRenderer tr = MinecraftClient.getInstance().textRenderer;
+                  long elapsed = System.currentTimeMillis() - start;
+                  float t = Math.min(1f, elapsed / (float) DURATION);       // 0..1
+                  float sec = elapsed / 1000f;
+                  float fade = t < 0.75f ? 1f : (1f - t) / 0.25f;           // Ausblenden am Ende
+
+                  int mainColor = incoming ? 0x2EFF6A : 0xFF8A2E;           // grün = bekommen, orange = gesendet
+
+                  // 1) Kurzer Blitz am Anfang
+                  if (t < 0.12f) {
+                      int a = (int) ((1f - t / 0.12f) * 90);
+                      ctx.fill(0, 0, w, h, argb(a, mainColor));
+                  }
+
+                  // 2) Pulsierendes Leuchten oben und unten
+                  float pulse = 0.65f + 0.35f * (float) Math.sin(sec * 9f);
+                  int glowA = (int) (150 * pulse * fade);
+                  int edge = (int) (h * 0.22f);
+                  ctx.fillGradient(0, 0, w, edge, argb(glowA, mainColor), argb(0, mainColor));
+                  ctx.fillGradient(0, h - edge, w, h, argb(0, mainColor), argb(glowA, mainColor));
+
+                  // 3) Münzregen: bekommen = fällt von oben, gesendet = fliegt nach oben weg
+                  for (int i = 0; i < COINS; i++) {
+                      float p = (sec - delay[i]) / fall[i];
+                      if (p <= 0f || p >= 1f) continue;
+                      float y = incoming ? (-20 + p * (h + 40)) : (h + 20 - p * (h + 40));
+                      float x = px[i] * w + (float) Math.sin(p * 7f + i) * 14f;
+                      int a = (int) (255 * fade * (1f - p * 0.4f));
+                      ctx.getMatrices().push();
+                      ctx.getMatrices().translate(x, y, 0);
+                      ctx.getMatrices().scale(size[i], size[i], 1f);
+                      ctx.drawTextWithShadow(tr, "$", 0, 0, argb(a, 0xFFD43B));
+                      ctx.getMatrices().pop();
+                  }
+
+                  // 4) Großer Betrag mit Pop-Animation
+                  float s;
+                  if (t < 0.08f)      s = (t / 0.08f) * 1.35f;
+                  else if (t < 0.16f) s = 1.35f - ((t - 0.08f) / 0.08f) * 0.35f;
+                  else                s = 1.0f + 0.04f * (float) Math.sin(sec * 8f);
+
+                  int textA = (int) (255 * fade);
+                  String sign = incoming ? "+ $" : "- $";
+
+                  ctx.getMatrices().push();
+                  ctx.getMatrices().translate(w / 2f, h * 0.30f, 0);
+                  ctx.getMatrices().scale(s * 3.5f, s * 3.5f, 1f);
+                  ctx.drawCenteredTextWithShadow(tr, sign + amount, 0, 0, argb(textA, mainColor));
+                  ctx.getMatrices().pop();
+
+                  // 5) Untertitel
+                  String sub = incoming ? "von " + player : "an " + player;
+                  ctx.getMatrices().push();
+                  ctx.getMatrices().translate(w / 2f, h * 0.30f + 38f * s, 0);
+                  ctx.getMatrices().scale(1.6f, 1.6f, 1f);
+                  ctx.drawCenteredTextWithShadow(tr, sub, 0, 0, argb(textA, 0xFFFFFF));
+                  ctx.getMatrices().pop();
+              }
+          }
+          EOF_5
+          gradle build --no-daemon
+
+      - name: Jar hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: payfx-jar
+          path: mod/build/libs/payfx-1.0.0.jar
