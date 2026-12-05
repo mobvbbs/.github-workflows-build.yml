@@ -11,11 +11,11 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 25
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.12
+          gradle-version: 9.7.1
 
       - name: Dateien erzeugen und bauen
         run: |
@@ -30,15 +30,14 @@ jobs:
           }
           EOF_0
           cat > gradle.properties <<'EOF_1'
-          org.gradle.jvmargs=-Xmx1G
-          minecraft_version=1.21.4
-          yarn_mappings=1.21.4+build.8
-          loader_version=0.16.10
-          fabric_version=0.119.2+1.21.4
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=26.3
+          loader_version=0.20.1
+          fabric_api_version=0.166.2+26.3
           EOF_1
           cat > build.gradle <<'EOF_2'
           plugins {
-              id 'fabric-loom' version '1.9-SNAPSHOT'
+              id 'net.fabricmc.fabric-loom' version '1.19-SNAPSHOT'
           }
 
           version = "1.0.0"
@@ -47,9 +46,8 @@ jobs:
 
           dependencies {
               minecraft "com.mojang:minecraft:${project.minecraft_version}"
-              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
-              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+              implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
           }
 
           processResources {
@@ -57,11 +55,11 @@ jobs:
               filesMatching("fabric.mod.json") { expand "version": project.version }
           }
 
-          tasks.withType(JavaCompile).configureEach { it.options.release = 21 }
+          tasks.withType(JavaCompile).configureEach { it.options.release = 25 }
 
           java {
-              sourceCompatibility = JavaVersion.VERSION_21
-              targetCompatibility = JavaVersion.VERSION_21
+              sourceCompatibility = JavaVersion.VERSION_25
+              targetCompatibility = JavaVersion.VERSION_25
           }
           EOF_2
           mkdir -p src/main/resources
@@ -77,9 +75,9 @@ jobs:
               "client": ["de.payfx.PayFxClient"]
             },
             "depends": {
-              "fabricloader": ">=0.16.0",
-              "minecraft": "~1.21.4",
-              "java": ">=21",
+              "fabricloader": ">=0.19.3",
+              "minecraft": "~26.3",
+              "java": ">=25",
               "fabric-api": "*"
             }
           }
@@ -88,18 +86,16 @@ jobs:
           cat > src/main/java/de/payfx/PayFxClient.java <<'EOF_4'
           package de.payfx;
 
-          import com.mojang.brigadier.arguments.StringArgumentType;
           import net.fabricmc.api.ClientModInitializer;
-          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
-          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
           import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
-          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
-          import net.minecraft.client.MinecraftClient;
-          import net.minecraft.client.sound.PositionedSoundInstance;
-          import net.minecraft.sound.SoundEvent;
-          import net.minecraft.sound.SoundEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.sounds.SoundEvent;
+          import net.minecraft.sounds.SoundEvents;
 
-          import java.util.Iterator;
           import java.util.List;
           import java.util.concurrent.CopyOnWriteArrayList;
           import java.util.regex.Matcher;
@@ -113,7 +109,6 @@ jobs:
                       "(?i)\\b([\\w.]{3,16}) paid you \\$\\s*([\\d.,]+\\s?[kmbtKMBT]?)");
               private static final Pattern OUTGOING = Pattern.compile(
                       "(?i)^\\s*you paid ([\\w.]{3,16}) \\$\\s*([\\d.,]+\\s?[kmbtKMBT]?)");
-              // =========================================================================
 
               private static final List<PayEffect> EFFECTS = new CopyOnWriteArrayList<>();
 
@@ -134,50 +129,40 @@ jobs:
                       }
                   });
 
-                  HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
-                      int w = ctx.getScaledWindowWidth();
-                      int h = ctx.getScaledWindowHeight();
-                      for (Iterator<PayEffect> it = EFFECTS.iterator(); it.hasNext(); ) {
-                          PayEffect e = it.next();
-                          if (e.finished()) {
-                              EFFECTS.remove(e);
-                          } else {
-                              e.render(ctx, w, h);
-                          }
-                      }
-                  });
-
-                  // Testbefehle: /payfx in Name 5k   |   /payfx out Name 5k
-                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
-                          dispatcher.register(ClientCommandManager.literal("payfx")
-                                  .then(ClientCommandManager.literal("in").executes(c -> {
-                                      trigger(true, "TestPlayer", "1.5M");
-                                      return 1;
-                                  }))
-                                  .then(ClientCommandManager.literal("out").executes(c -> {
-                                      trigger(false, "TestPlayer", "250K");
-                                      return 1;
-                                  }))));
+                  HudElementRegistry.attachElementBefore(
+                          VanillaHudElements.CHAT,
+                          Identifier.fromNamespaceAndPath("payfx", "overlay"),
+                          (graphics, deltaTracker) -> {
+                              int w = graphics.guiWidth();
+                              int h = graphics.guiHeight();
+                              for (PayEffect e : EFFECTS) {
+                                  if (e.finished()) {
+                                      EFFECTS.remove(e);
+                                  } else {
+                                      e.render(graphics, w, h);
+                                  }
+                              }
+                          });
               }
 
               private static void trigger(boolean incoming, String player, String amount) {
-                  MinecraftClient mc = MinecraftClient.getInstance();
+                  Minecraft mc = Minecraft.getInstance();
                   mc.execute(() -> {
                       EFFECTS.add(new PayEffect(incoming, player, amount.trim()));
                       if (incoming) {
-                          play(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.2f);
-                          play(SoundEvents.ENTITY_EXPERIENCE_ORB_PICKUP, 1.0f);
+                          play(SoundEvents.PLAYER_LEVELUP, 1.2f);
+                          play(SoundEvents.EXPERIENCE_ORB_PICKUP, 1.0f);
                           play(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.4f);
                       } else {
-                          play(SoundEvents.ENTITY_ARROW_HIT_PLAYER, 0.8f);
-                          play(SoundEvents.BLOCK_AMETHYST_BLOCK_CHIME, 0.9f);
+                          play(SoundEvents.ARROW_HIT_PLAYER, 0.8f);
+                          play(SoundEvents.AMETHYST_BLOCK_CHIME, 0.9f);
                       }
                   });
               }
 
               private static void play(SoundEvent sound, float pitch) {
-                  MinecraftClient.getInstance().getSoundManager()
-                          .play(PositionedSoundInstance.master(sound, pitch, 1.0f));
+                  Minecraft.getInstance().getSoundManager()
+                          .play(SimpleSoundInstance.forUI(sound, pitch, 1.0f));
               }
           }
           EOF_4
@@ -185,9 +170,9 @@ jobs:
           cat > src/main/java/de/payfx/PayEffect.java <<'EOF_5'
           package de.payfx;
 
-          import net.minecraft.client.MinecraftClient;
-          import net.minecraft.client.font.TextRenderer;
-          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.Font;
+          import net.minecraft.client.gui.GuiGraphicsExtractor;
 
           import java.util.Random;
 
@@ -201,10 +186,10 @@ jobs:
               private final String amount;
               private final long start = System.currentTimeMillis();
 
-              private final float[] px = new float[COINS];   // x-Position (0..1)
-              private final float[] delay = new float[COINS]; // Startverzögerung (Sek.)
-              private final float[] fall = new float[COINS];  // Fall-Dauer (Sek.)
-              private final float[] size = new float[COINS];  // Größe
+              private final float[] px = new float[COINS];
+              private final float[] delay = new float[COINS];
+              private final float[] fall = new float[COINS];
+              private final float[] size = new float[COINS];
 
               public PayEffect(boolean incoming, String player, String amount) {
                   this.incoming = incoming;
@@ -213,7 +198,7 @@ jobs:
                   Random r = new Random();
                   for (int i = 0; i < COINS; i++) {
                       px[i] = r.nextFloat();
-                      delay[i] = r.nextFloat() * 1.0f;
+                      delay[i] = r.nextFloat();
                       fall[i] = 1.0f + r.nextFloat() * 0.9f;
                       size[i] = 1.0f + r.nextFloat() * 1.5f;
                   }
@@ -224,44 +209,53 @@ jobs:
               }
 
               private static int argb(int alpha, int rgb) {
-                  alpha = Math.max(8, Math.min(255, alpha)); // Alpha <4 wird von Minecraft bei Text als "voll" gerendert
+                  alpha = Math.max(8, Math.min(255, alpha));
                   return (alpha << 24) | (rgb & 0xFFFFFF);
               }
 
-              public void render(DrawContext ctx, int w, int h) {
-                  TextRenderer tr = MinecraftClient.getInstance().textRenderer;
+              private static void centeredText(GuiGraphicsExtractor g, Font font, String s,
+                                               float cx, float y, float scale, int color) {
+                  g.pose().pushMatrix();
+                  g.pose().translate(cx, y);
+                  g.pose().scale(scale, scale);
+                  g.text(font, s, -font.width(s) / 2, 0, color, true);
+                  g.pose().popMatrix();
+              }
+
+              public void render(GuiGraphicsExtractor g, int w, int h) {
+                  Font font = Minecraft.getInstance().font;
                   long elapsed = System.currentTimeMillis() - start;
-                  float t = Math.min(1f, elapsed / (float) DURATION);       // 0..1
+                  float t = Math.min(1f, elapsed / (float) DURATION);
                   float sec = elapsed / 1000f;
-                  float fade = t < 0.75f ? 1f : (1f - t) / 0.25f;           // Ausblenden am Ende
+                  float fade = t < 0.75f ? 1f : (1f - t) / 0.25f;
 
-                  int mainColor = incoming ? 0x2EFF6A : 0xFF8A2E;           // grün = bekommen, orange = gesendet
+                  int mainColor = incoming ? 0x2EFF6A : 0xFF8A2E; // grün = bekommen, orange = gesendet
 
-                  // 1) Kurzer Blitz am Anfang
+                  // 1) Blitz am Anfang
                   if (t < 0.12f) {
                       int a = (int) ((1f - t / 0.12f) * 90);
-                      ctx.fill(0, 0, w, h, argb(a, mainColor));
+                      g.fill(0, 0, w, h, argb(a, mainColor));
                   }
 
                   // 2) Pulsierendes Leuchten oben und unten
                   float pulse = 0.65f + 0.35f * (float) Math.sin(sec * 9f);
                   int glowA = (int) (150 * pulse * fade);
                   int edge = (int) (h * 0.22f);
-                  ctx.fillGradient(0, 0, w, edge, argb(glowA, mainColor), argb(0, mainColor));
-                  ctx.fillGradient(0, h - edge, w, h, argb(0, mainColor), argb(glowA, mainColor));
+                  g.fillGradient(0, 0, w, edge, argb(glowA, mainColor), argb(0, mainColor));
+                  g.fillGradient(0, h - edge, w, h, argb(0, mainColor), argb(glowA, mainColor));
 
-                  // 3) Münzregen: bekommen = fällt von oben, gesendet = fliegt nach oben weg
+                  // 3) Münzregen
                   for (int i = 0; i < COINS; i++) {
                       float p = (sec - delay[i]) / fall[i];
                       if (p <= 0f || p >= 1f) continue;
                       float y = incoming ? (-20 + p * (h + 40)) : (h + 20 - p * (h + 40));
                       float x = px[i] * w + (float) Math.sin(p * 7f + i) * 14f;
                       int a = (int) (255 * fade * (1f - p * 0.4f));
-                      ctx.getMatrices().push();
-                      ctx.getMatrices().translate(x, y, 0);
-                      ctx.getMatrices().scale(size[i], size[i], 1f);
-                      ctx.drawTextWithShadow(tr, "$", 0, 0, argb(a, 0xFFD43B));
-                      ctx.getMatrices().pop();
+                      g.pose().pushMatrix();
+                      g.pose().translate(x, y);
+                      g.pose().scale(size[i], size[i]);
+                      g.text(font, "$", 0, 0, argb(a, 0xFFD43B), true);
+                      g.pose().popMatrix();
                   }
 
                   // 4) Großer Betrag mit Pop-Animation
@@ -272,20 +266,11 @@ jobs:
 
                   int textA = (int) (255 * fade);
                   String sign = incoming ? "+ $" : "- $";
-
-                  ctx.getMatrices().push();
-                  ctx.getMatrices().translate(w / 2f, h * 0.30f, 0);
-                  ctx.getMatrices().scale(s * 3.5f, s * 3.5f, 1f);
-                  ctx.drawCenteredTextWithShadow(tr, sign + amount, 0, 0, argb(textA, mainColor));
-                  ctx.getMatrices().pop();
+                  centeredText(g, font, sign + amount, w / 2f, h * 0.30f, s * 3.5f, argb(textA, mainColor));
 
                   // 5) Untertitel
                   String sub = incoming ? "von " + player : "an " + player;
-                  ctx.getMatrices().push();
-                  ctx.getMatrices().translate(w / 2f, h * 0.30f + 38f * s, 0);
-                  ctx.getMatrices().scale(1.6f, 1.6f, 1f);
-                  ctx.drawCenteredTextWithShadow(tr, sub, 0, 0, argb(textA, 0xFFFFFF));
-                  ctx.getMatrices().pop();
+                  centeredText(g, font, sub, w / 2f, h * 0.30f + 38f * s, 1.6f, argb(textA, 0xFFFFFF));
               }
           }
           EOF_5
